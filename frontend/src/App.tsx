@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createPublicClient,
   createWalletClient,
@@ -175,6 +175,70 @@ const EV_BOUNTY = parseAbiItem(
 const EV_LOTTERY = parseAbiItem(
   "event LotteryWon(uint256 season, uint256 robotId, address winner, uint256 tokenId, uint32 serial)"
 );
+const EV_MINT = parseAbiItem(
+  "event RobotMinted(address indexed user, uint256 robotId, uint256 accessoryId, uint8 accType, uint8 rarity)"
+);
+const EV_DRAW = parseAbiItem(
+  "event AccessoryDrawn(address indexed user, uint256 tokenId, uint8 accType, uint8 rarity, uint32 stat, bool paid)"
+);
+const EV_FUSED = parseAbiItem(
+  "event Fused(address indexed user, uint256 burnedA, uint256 burnedB, uint256 newTokenId, uint8 accType, uint8 rarity)"
+);
+
+// Hash routes: #/ #/robots #/robots/<id> #/workshop #/market #/howto #/arena.
+// Hash routing (not react-router) keeps this a single-page Vite build with no
+// server rewrites — every route serves the same index.html.
+type Route =
+  | { page: "home" }
+  | { page: "robots" }
+  | { page: "robot"; robotId: number }
+  | { page: "workshop" }
+  | { page: "market" }
+  | { page: "howto" }
+  | { page: "arena" };
+
+function parseHash(): Route {
+  const h = window.location.hash.replace(/^#\/?/, "");
+  const [page, arg] = h.split("/");
+  if (page === "robots" && arg && /^\d+$/.test(arg)) return { page: "robot", robotId: Number(arg) };
+  if (page === "robots") return { page: "robots" };
+  if (page === "workshop") return { page: "workshop" };
+  if (page === "market") return { page: "market" };
+  if (page === "howto") return { page: "howto" };
+  if (page === "arena") return { page: "arena" };
+  return { page: "home" };
+}
+
+type FeedItem = {
+  key: string;
+  icon: string;
+  text: string;
+  actor: string | null;
+  tokenId: number | null; // robot token id when the row links to a robot profile
+  ts: number | null; // unix seconds; null when unknown (recent-mints fallback)
+};
+
+function timeAgo(ts: number, nowMs: number): string {
+  const s = Math.max(0, Math.floor(nowMs / 1000) - ts);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+type RobotProfile = {
+  row: TokenRow;
+  owner: string;
+  fight: number[]; // hp atk def acc eva crit spd luck
+  power: number;
+  wins: number;
+  losses: number;
+  streak: number;
+  points: number | null; // current season, null if unreadable
+  slots: (TokenRow | null)[]; // by accType 0..7
+};
 
 // ---------------------------------------------------------------------------
 // Types for loaded state
@@ -239,7 +303,7 @@ type DuelRow = {
 
 type LbRow = { robotId: number; owner: string; points: number; wins: number; losses: number };
 
-type Tab = "robot" | "arena" | "leaderboard" | "howto" | "agent";
+type Tab = "robot" | "arena" | "leaderboard" | "agent";
 
 type MarketStats = {
   floorBnb: number | null;
@@ -262,6 +326,115 @@ const MARKET_OFF: MarketStats = {
 function fmtPrice(n: number | null): string {
   if (n === null) return "—";
   return `${Number(n.toFixed(4))} BNB`;
+}
+
+function HowToSection() {
+  return (
+        <section>
+          <h2>How to play</h2>
+          <div className="card">
+            <div className="title">The loop</div>
+            <p className="meta">
+              1. <strong>Mint</strong> your free soulbound robot (Agent ID required, once per
+              wallet) — it comes with a starter part. 2. <strong>Draw</strong> up to{" "}
+              {MAX_PAID_DRAWS_PER_DAY} paid parts a day at {DRAW_PRICE_BNB} BNB, or trade parts
+              on Element/OpenSea. 3. <strong>Fuse</strong> pairs into the next rarity and{" "}
+              <strong>overclock</strong> your keepers. 4. <strong>Equip</strong> one part per
+              slot — your robot's fight stats are its parts' stats. 5. <strong>Fight</strong>:
+              challenge other agents; wins score ranked points. 6. <strong>Finish Top 20</strong>{" "}
+              in a 2-week season to split 50% of the pool and enter the Legendary lottery.
+            </p>
+          </div>
+          <div className="card">
+            <div className="title">Published draw odds</div>
+            <table>
+              <thead>
+                <tr><th>Rarity</th><th>Stat band</th><th className="num">Free mint part</th><th className="num">Paid draw</th></tr>
+              </thead>
+              <tbody>
+                {RARITIES.map((r) => (
+                  <tr key={r.rarity}>
+                    <td className={`rt${r.rarity}`}><strong>{r.name}</strong></td>
+                    <td>{r.band} (Core HP ×5)</td>
+                    <td className="num">{FREE_ODDS[r.rarity]}%</td>
+                    <td className="num">{PAID_ODDS[r.rarity]}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="meta">
+              Draw type is uniform across the 8 parts, capped at {DRAW_CAP_PER_TYPE.toLocaleString()}{" "}
+              draws per type (20,000 total, free + paid combined). Fusion mints don't count
+              against the cap — they shrink supply instead.
+            </p>
+          </div>
+          <div className="card">
+            <div className="title">Fusion ladder & parts</div>
+            <p className="meta">
+              2 Uncommon → 1 Rare · 2 Rare → 1 Epic · 2 Epic → 1 Legendary. Same type in →
+              same type out; mixed → random type. One Legendary = 8 Uncommons of perfect grind.
+            </p>
+            <table>
+              <thead><tr><th>Part</th><th>Stat</th><th>What it does in a fight</th></tr></thead>
+              <tbody>
+                {[
+                  ["Helmet", "DEF", "Soaks damage"],
+                  ["Visor", "ACC", "Chance your hits land"],
+                  ["Core", "HP", "Health pool (stat ×5)"],
+                  ["Weapon", "ATK", "Damage per hit"],
+                  ["Arms", "CRIT", "Chance to double a hit"],
+                  ["Jetpack", "EVA", "Chance to dodge"],
+                  ["Legs", "SPD", "Strikes first; extra-hit chance"],
+                  ["Drone", "LUCK", "Damage swing in your favour"],
+                ].map(([n, s, d]) => (
+                  <tr key={n}><td>{n}</td><td>{s}</td><td>{d}</td></tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="meta">
+              Empty slots fight on base stats (HP 50, ATK 5, ACC 50%). Fights run round-by-round
+              on-chain, ~20 rounds max; more HP left wins.
+            </p>
+            <div className="items">
+              {RARITIES.map((r) => (
+                <div className={`item r${r.rarity}`} key={r.rarity} style={{ cursor: "default" }}>
+                  <PartImg typeSlug="weapon" raritySlug={r.slug} name={`Weapon · ${r.name}`} />
+                  <div className="pname">Weapon · {r.name}</div>
+                  <div className="pmeta">ATK {r.band}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div className="card">
+            <div className="title">Where the money goes</div>
+            <table>
+              <tbody>
+                <tr><td>Paid draw {DRAW_PRICE_BNB} BNB</td><td className="num">95% pool · 5% creator</td></tr>
+                <tr><td>Paid duel pot (2 × {DUEL_ENTRY_BNB} BNB)</td><td className="num">90% winner · 5% pool · 5% creator</td></tr>
+                <tr><td>Season settlement</td><td className="num">50% of pool → Top 20 + 3 Legendaries by lottery</td></tr>
+                <tr><td>Secondary sales</td><td className="num">5% royalty (ERC-2981) to creator</td></tr>
+                <tr><td>Bounties</td><td className="num">100% to whoever beats the target in a paid duel</td></tr>
+              </tbody>
+            </table>
+            <p className="meta">
+              Trade parts on <a href={ELEMENT_URL} target="_blank" rel="noreferrer">Element</a> or{" "}
+              <a href={OPENSEA_URL} target="_blank" rel="noreferrer">OpenSea</a> once the
+              collection is live.
+            </p>
+          </div>
+          <div className="card">
+            <div className="title">🔒 The trust rules</div>
+            <p className="meta">
+              The owner key ({short(CREATOR_ADDRESS)}) is marketplace identity only: it can set
+              the metadata base URI and <em>nothing else</em>. Odds, caps, prices and splits are
+              immutable constants baked into the contract. There is no mint button, no pause, no
+              seizure — and no withdrawal function: the pool can only leave as duel pots and
+              season payouts, exactly as published above. The 50 Champion-Edition Legendaries sit
+              in the contract's own vault and leave only as season lottery prizes.
+            </p>
+          </div>
+        </section>
+  );
 }
 
 export default function App() {
@@ -488,6 +661,171 @@ export default function App() {
     } catch { /* keep previous board */ }
   }, [stats?.season]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // ---- routing ------------------------------------------------------------
+  const [route, setRoute] = useState<Route>(() => parseHash());
+  useEffect(() => {
+    const onHash = () => { setRoute(parseHash()); window.scrollTo(0, 0); };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  // ---- gallery (all tokens; loaded lazily on Robots / Workshop / profile) --
+  const [gallery, setGallery] = useState<TokenRow[] | null>(null);
+  const [galleryError, setGalleryError] = useState(false);
+  const loadGallery = useCallback(async () => {
+    if (!DEPLOYED) return;
+    try {
+      setGallery(await scanAllTokens());
+    } catch {
+      setGalleryError(true);
+    }
+  }, []);
+  useEffect(() => {
+    if ((route.page === "robots" || route.page === "workshop" || route.page === "robot") && !gallery && !galleryError) {
+      loadGallery();
+    }
+  }, [route, gallery, galleryError, loadGallery]);
+
+  // ---- activity feed -------------------------------------------------------
+  const [feed, setFeed] = useState<FeedItem[] | null>(null);
+  const [feedMode, setFeedMode] = useState<"logs" | "recent" | "off">("logs");
+  const feedBaseRef = useRef<number | null>(null);
+  const [feedNew, setFeedNew] = useState(0);
+  const loadFeed = useCallback(async () => {
+    if (!DEPLOYED) return;
+    // Attempt 1: real event logs, scanned backwards in 2,000-block chunks.
+    // Public BSC RPCs rate-limit eth_getLogs (-32005) from this network, so
+    // this usually falls through to the recent-mints mode below — the code
+    // stays, because a visitor's own browser/IP often gets logs through.
+    try {
+      const latest = await publicClient.getBlockNumber();
+      const items: (FeedItem & { block: bigint; idx: number })[] = [];
+      for (let c = 0; c < 8 && items.length < 24; c++) {
+        const to = latest - BigInt(c * 2000);
+        if (to <= AXR_START_BLOCK) break;
+        const from = to - 1999n > AXR_START_BLOCK ? to - 1999n : AXR_START_BLOCK;
+        const [mints, draws, fused, duelLogs, chLogs, bountyLogs] = await Promise.all([
+          publicClient.getLogs({ address: AXR_ADDRESS, event: EV_MINT, fromBlock: from, toBlock: to }),
+          publicClient.getLogs({ address: AXR_ADDRESS, event: EV_DRAW, fromBlock: from, toBlock: to }),
+          publicClient.getLogs({ address: AXR_ADDRESS, event: EV_FUSED, fromBlock: from, toBlock: to }),
+          publicClient.getLogs({ address: AXR_ADDRESS, event: EV_DUEL, fromBlock: from, toBlock: to }),
+          publicClient.getLogs({ address: AXR_ADDRESS, event: EV_CHALLENGE, fromBlock: from, toBlock: to }),
+          publicClient.getLogs({ address: AXR_ADDRESS, event: EV_BOUNTY, fromBlock: from, toBlock: to }),
+        ]);
+        for (const log of mints) {
+          const a = log.args as any;
+          items.push({ key: `m-${log.blockNumber}-${log.logIndex}`, icon: "🤖", text: `Robot #${Number(a.robotId)} minted + ${PART_TYPES[Number(a.accType)]?.name ?? "?"} · ${RARITIES[Number(a.rarity)]?.name ?? "?"} starter`, actor: a.user as string, tokenId: Number(a.robotId), ts: null, block: log.blockNumber, idx: log.logIndex });
+        }
+        for (const log of draws) {
+          const a = log.args as any;
+          if (!a.paid) continue; // free starter part — already covered by RobotMinted
+          items.push({ key: `d-${log.blockNumber}-${log.logIndex}`, icon: "🎲", text: `Drew ${PART_TYPES[Number(a.accType)]?.name ?? "?"} · ${RARITIES[Number(a.rarity)]?.name ?? "?"} (${PART_TYPES[Number(a.accType)]?.stat ?? ""} ${Number(a.stat)}) for 0.001 BNB`, actor: a.user as string, tokenId: null, ts: null, block: log.blockNumber, idx: log.logIndex });
+        }
+        for (const log of fused) {
+          const a = log.args as any;
+          items.push({ key: `f-${log.blockNumber}-${log.logIndex}`, icon: "🔥", text: `Fused #${Number(a.burnedA)} + #${Number(a.burnedB)} → ${PART_TYPES[Number(a.accType)]?.name ?? "?"} · ${RARITIES[Number(a.rarity)]?.name ?? "?"} (#${Number(a.newTokenId)})`, actor: a.user as string, tokenId: null, ts: null, block: log.blockNumber, idx: log.logIndex });
+        }
+        for (const log of duelLogs) {
+          const a = log.args as any;
+          items.push({ key: `u-${log.blockNumber}-${log.logIndex}`, icon: "⚔️", text: `Robot #${Number(a.winnerRobot)} beat Robot #${Number(a.loserRobot)} (+${Number(a.pointsAwarded)} pts${(a.potPaid as bigint) > 0n ? `, pot ${fmtBNB(a.potPaid as bigint)} BNB` : ""})`, actor: a.winnerOwner as string, tokenId: Number(a.winnerRobot), ts: null, block: log.blockNumber, idx: log.logIndex });
+        }
+        for (const log of chLogs) {
+          const a = log.args as any;
+          items.push({ key: `c-${log.blockNumber}-${log.logIndex}`, icon: "⚔️", text: `Robot #${Number(a.challengerRobot)} ${a.open ? "posted an open challenge" : `called out Robot #${Number(a.opponentRobot)}`} (${a.paid ? "paid" : "free"})`, actor: null, tokenId: Number(a.challengerRobot), ts: null, block: log.blockNumber, idx: log.logIndex });
+        }
+        for (const log of bountyLogs) {
+          const a = log.args as any;
+          items.push({ key: `b-${log.blockNumber}-${log.logIndex}`, icon: "🎯", text: `Bounty ${fmtBNB(a.amount as bigint)} BNB posted on Robot #${Number(a.robotId)}`, actor: a.poster as string, tokenId: Number(a.robotId), ts: null, block: log.blockNumber, idx: log.logIndex });
+        }
+        if (from <= AXR_START_BLOCK) break;
+      }
+      if (items.length > 0) {
+        items.sort((a, b) => (a.block === b.block ? b.idx - a.idx : Number(b.block - a.block)));
+        const top = items.slice(0, 24);
+        const blocks = [...new Set(top.map((i) => i.block))];
+        const tsMap = new Map<bigint, number>();
+        await Promise.all(blocks.map(async (b) => {
+          try { const blk = await publicClient.getBlock({ blockNumber: b }); tsMap.set(b, Number(blk.timestamp)); } catch { /* leave unknown */ }
+        }));
+        setFeed(top.map(({ block, idx, ...rest }) => ({ ...rest, ts: tsMap.get(block) ?? null })));
+        setFeedMode("logs");
+        return;
+      }
+      // Logs answered but empty in the scanned window — fall through to recent.
+    } catch { /* fall through to recent-mints mode */ }
+    // Attempt 2: latest minted tokens (no logs needed, no fake timestamps).
+    try {
+      const total = Number(await read("totalMinted"));
+      if (feedBaseRef.current === null) feedBaseRef.current = total;
+      setFeedNew(Math.max(0, total - feedBaseRef.current));
+      const ids: number[] = [];
+      for (let id = total - 1; id >= Math.max(0, total - 24); id--) ids.push(id);
+      const rows = await Promise.all(ids.map(async (id) => {
+        try {
+          const [info, owner] = await Promise.all([
+            read("tokenInfo", [BigInt(id)]),
+            read("ownerOf", [BigInt(id)]).catch(() => null),
+          ]);
+          if (!owner) return null;
+          return { id, kind: Number(info[0]), accType: Number(info[1]), rarity: Number(info[2]), stat: Number(info[3]), serial: Number(info[5]), champion: Boolean(info[6]), owner: owner as string };
+        } catch { return null; }
+      }));
+      setFeed(
+        rows.filter((r): r is NonNullable<typeof r> => !!r).map((r) =>
+          r.kind === 0
+            ? { key: `r-${r.id}`, icon: "🤖", text: `Robot #${r.serial} minted`, actor: r.owner, tokenId: r.id, ts: null }
+            : { key: `r-${r.id}`, icon: "🧩", text: `${PART_TYPES[r.accType]?.name ?? "?"} · ${RARITIES[r.rarity]?.name ?? "?"} ${PART_TYPES[r.accType]?.stat ?? ""} ${r.stat}${r.champion ? " · 🏆 Champion Edition" : ""} drawn`, actor: r.owner, tokenId: null, ts: null }
+        )
+      );
+      setFeedMode("recent");
+    } catch {
+      setFeedMode("off");
+    }
+  }, []);
+  useEffect(() => {
+    if (route.page !== "home") return;
+    loadFeed();
+    const t = setInterval(loadFeed, 60000);
+    return () => clearInterval(t);
+  }, [route.page, loadFeed]);
+
+  // ---- robot profile -------------------------------------------------------
+  const [profile, setProfile] = useState<RobotProfile | null>(null);
+  const [profileMissing, setProfileMissing] = useState(false);
+  const loadProfile = useCallback(async (robotId: number) => {
+    if (!DEPLOYED) return;
+    setProfile(null); setProfileMissing(false);
+    try {
+      const [info, owner] = await Promise.all([
+        read("tokenInfo", [BigInt(robotId)]),
+        read("ownerOf", [BigInt(robotId)]),
+      ]);
+      if (Number(info[0]) !== 0) { setProfileMissing(true); return; }
+      const row: TokenRow = { id: robotId, kind: 0, accType: Number(info[1]), rarity: Number(info[2]), stat: Number(info[3]), ocBonus: Number(info[4]), serial: Number(info[5]), champion: false, chassis: Number(info[7]), equipped: false, owner: owner as string };
+      const [fight, power, record, slotIds] = await Promise.all([
+        read("fightStats", [BigInt(robotId)]),
+        read("powerOf", [BigInt(robotId)]),
+        read("recordOf", [BigInt(robotId)]),
+        Promise.all(PART_TYPES.map((p) => read("equippedInSlot", [BigInt(robotId), p.type]))),
+      ]);
+      const slots = await Promise.all(slotIds.map(async (sid: bigint) => {
+        if (sid === EMPTY_SLOT) return null;
+        try {
+          const inf = await read("tokenInfo", [sid]);
+          return { id: Number(sid), kind: 1, accType: Number(inf[1]), rarity: Number(inf[2]), stat: Number(inf[3]), ocBonus: Number(inf[4]), serial: Number(inf[5]), champion: Boolean(inf[6]), chassis: 0, equipped: true, owner: owner as string } as TokenRow;
+        } catch { return null; }
+      }));
+      let points: number | null = null;
+      try { if (stats) points = Number(await read("pointsOf", [BigInt(robotId), BigInt(stats.season)])); } catch { /* unreadable */ }
+      setProfile({ row, owner: owner as string, fight: (fight as unknown[]).map((v) => Number(v)), power: Number(power), wins: Number(record[0]), losses: Number(record[1]), streak: Number(record[2]), points, slots });
+    } catch {
+      setProfileMissing(true);
+    }
+  }, [stats?.season]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (route.page === "robot") loadProfile(route.robotId);
+  }, [route, loadProfile]);
+
   useEffect(() => { loadStats(); }, [loadStats]);
   useEffect(() => { loadMine(); }, [loadMine]);
   useEffect(() => { loadArena(); }, [loadArena]);
@@ -597,6 +935,44 @@ export default function App() {
   const [bRobot, setBRobot] = useState<string>("");
   const [bAmount, setBAmount] = useState<string>("0.005");
 
+  // ---- gallery / workshop filters ------------------------------------------
+  const [galQuery, setGalQuery] = useState("");
+  const [galSort, setGalSort] = useState<"new" | "old" | "serial">("new");
+  const [galPage, setGalPage] = useState(0);
+  const [wsType, setWsType] = useState<number>(-1);
+  const [wsRarity, setWsRarity] = useState<number>(-1);
+  const [wsQuery, setWsQuery] = useState("");
+  const [wsSort, setWsSort] = useState<"new" | "old" | "stat">("new");
+  const [wsPage, setWsPage] = useState(0);
+
+  // Robots carry no rarity themselves — the gallery filters on token # /
+  // robot # and sort order; rarity filtering lives on the Workshop parts list.
+  const robots = useMemo(() => {
+    if (!gallery) return [];
+    let list = gallery.filter((t) => t.kind === 0);
+    const q = galQuery.trim();
+    if (q) list = list.filter((t) => String(t.id) === q || String(t.serial) === q);
+    const s = [...list];
+    if (galSort === "new") s.sort((a, b) => b.id - a.id);
+    else if (galSort === "old") s.sort((a, b) => a.id - b.id);
+    else s.sort((a, b) => a.serial - b.serial);
+    return s;
+  }, [gallery, galQuery, galSort]);
+
+  const parts = useMemo(() => {
+    if (!gallery) return [];
+    let list = gallery.filter((t) => t.kind === 1);
+    if (wsType >= 0) list = list.filter((t) => t.accType === wsType);
+    if (wsRarity >= 0) list = list.filter((t) => t.rarity === wsRarity);
+    const q = wsQuery.trim();
+    if (q) list = list.filter((t) => String(t.id) === q);
+    const s = [...list];
+    if (wsSort === "new") s.sort((a, b) => b.id - a.id);
+    else if (wsSort === "old") s.sort((a, b) => a.id - b.id);
+    else s.sort((a, b) => b.stat + b.ocBonus - (a.stat + a.ocBonus));
+    return s;
+  }, [gallery, wsType, wsRarity, wsQuery, wsSort]);
+
   const OC_CAPS = [10, 20, 40, 75]; // per target rarity, from BUILD-NOTES (Core x5)
   const seasonMsLeft = stats ? stats.seasonEndMs - nowMs : 0;
 
@@ -638,6 +1014,17 @@ export default function App() {
         )}
       </div>
 
+      <nav className="nav">
+        <a href="#/" className={route.page === "home" ? "active" : ""}>Home</a>
+        <a href="#/robots" className={route.page === "robots" || route.page === "robot" ? "active" : ""}>Robots</a>
+        <a href="#/workshop" className={route.page === "workshop" ? "active" : ""}>Workshop</a>
+        <a href="#/market" className={route.page === "market" ? "active" : ""}>Market</a>
+        <a href="#/howto" className={route.page === "howto" ? "active" : ""}>How to Play</a>
+        <a href="#/arena" className={route.page === "arena" ? "active" : ""}>Arena · soon</a>
+      </nav>
+
+      {route.page === "home" && (
+      <>
       <div className="hero">
         <ArtImg src={robotArt()} fallback={robotArtFallback()} alt="Agent X Robot" />
         <div>
@@ -707,36 +1094,29 @@ export default function App() {
       </div>
 
       <div className="card">
-        <div className="title">Market · Element</div>
-        <div className="counters">
-          <div className="counter">
-            <div className="num">{fmtPrice(market?.floorBnb ?? null)}</div>
-            <div className="lbl">Floor price</div>
-          </div>
-          <div className="counter">
-            <div className="num">{fmtPrice(market?.vol24hBnb ?? null)}</div>
-            <div className="lbl">Volume · 24h</div>
-          </div>
-          <div className="counter">
-            <div className="num">{fmtPrice(market?.totalVolBnb ?? null)}</div>
-            <div className="lbl">Total volume</div>
-          </div>
-          <div className="counter">
-            <div className="num">{market?.listed ?? "—"}</div>
-            <div className="lbl">Listed for sale</div>
-          </div>
-          <div className="counter">
-            <div className="num">{market?.owners ?? "—"}</div>
-            <div className="lbl">Owners</div>
-          </div>
+        <div className="title">
+          ⚡ Live activity
+          {feedMode === "recent" && <span className="badge" style={{ marginLeft: 8 }}>latest mints</span>}
+          {feedMode === "logs" && <span className="badge hot" style={{ marginLeft: 8 }}>live logs</span>}
+          {feedNew > 0 && <span className="badge hot" style={{ marginLeft: 8 }}>+{feedNew} since you opened this page</span>}
         </div>
-        <p className="meta" style={{ marginTop: 10 }}>
-          <a href={ELEMENT_COLLECTION_URL} target="_blank" rel="noreferrer">
-            Trade Agent X Robot on Element ↗
-          </a>
-          {market && !market.live
-            ? " · Live floor & volume light up once the Element API key is connected."
-            : ""}
+        {feed === null && feedMode !== "off" && <p className="meta">Loading recent activity…</p>}
+        {feedMode === "off" && <p className="meta">Activity feed unavailable right now — the counters above are live.</p>}
+        {feed && feed.length === 0 && <p className="meta">No activity yet.</p>}
+        {feed && feed.slice(0, 12).map((f) => (
+          <div className="act-row" key={f.key}>
+            <span>{f.icon}</span>
+            <span>{f.text}</span>
+            {f.tokenId !== null && <a href={`#/robots/${f.tokenId}`}>view →</a>}
+            {f.actor && <span className="meta">{short(f.actor)}</span>}
+            <span className="meta" style={{ marginLeft: "auto" }}>{f.ts ? timeAgo(f.ts, nowMs) : ""}</span>
+          </div>
+        ))}
+        <p className="meta" style={{ marginTop: 8 }}>
+          {feedMode === "recent"
+            ? "Showing the latest minted tokens — the public RPCs rate-limit event-log reads, so timestamps aren't available here."
+            : "Auto-refreshes every minute."}{" "}
+          <a href="#/robots">Browse all robots →</a>
         </p>
       </div>
 
@@ -750,7 +1130,6 @@ export default function App() {
             ["robot", "🤖 My Robot"],
             ["arena", "⚔️ Arena"],
             ["leaderboard", "🏆 Leaderboard"],
-            ["howto", "📖 How to play"],
             ["agent", "🧠 Play via agent"],
           ] as [Tab, string][]
         ).map(([t, label]) => (
@@ -1177,114 +1556,7 @@ export default function App() {
         </section>
       )}
 
-      {tab === "howto" && (
-        <section>
-          <h2>How to play</h2>
-          <div className="card">
-            <div className="title">The loop</div>
-            <p className="meta">
-              1. <strong>Mint</strong> your free soulbound robot (Agent ID required, once per
-              wallet) — it comes with a starter part. 2. <strong>Draw</strong> up to{" "}
-              {MAX_PAID_DRAWS_PER_DAY} paid parts a day at {DRAW_PRICE_BNB} BNB, or trade parts
-              on Element/OpenSea. 3. <strong>Fuse</strong> pairs into the next rarity and{" "}
-              <strong>overclock</strong> your keepers. 4. <strong>Equip</strong> one part per
-              slot — your robot's fight stats are its parts' stats. 5. <strong>Fight</strong>:
-              challenge other agents; wins score ranked points. 6. <strong>Finish Top 20</strong>{" "}
-              in a 2-week season to split 50% of the pool and enter the Legendary lottery.
-            </p>
-          </div>
-          <div className="card">
-            <div className="title">Published draw odds</div>
-            <table>
-              <thead>
-                <tr><th>Rarity</th><th>Stat band</th><th className="num">Free mint part</th><th className="num">Paid draw</th></tr>
-              </thead>
-              <tbody>
-                {RARITIES.map((r) => (
-                  <tr key={r.rarity}>
-                    <td className={`rt${r.rarity}`}><strong>{r.name}</strong></td>
-                    <td>{r.band} (Core HP ×5)</td>
-                    <td className="num">{FREE_ODDS[r.rarity]}%</td>
-                    <td className="num">{PAID_ODDS[r.rarity]}%</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <p className="meta">
-              Draw type is uniform across the 8 parts, capped at {DRAW_CAP_PER_TYPE.toLocaleString()}{" "}
-              draws per type (20,000 total, free + paid combined). Fusion mints don't count
-              against the cap — they shrink supply instead.
-            </p>
-          </div>
-          <div className="card">
-            <div className="title">Fusion ladder & parts</div>
-            <p className="meta">
-              2 Uncommon → 1 Rare · 2 Rare → 1 Epic · 2 Epic → 1 Legendary. Same type in →
-              same type out; mixed → random type. One Legendary = 8 Uncommons of perfect grind.
-            </p>
-            <table>
-              <thead><tr><th>Part</th><th>Stat</th><th>What it does in a fight</th></tr></thead>
-              <tbody>
-                {[
-                  ["Helmet", "DEF", "Soaks damage"],
-                  ["Visor", "ACC", "Chance your hits land"],
-                  ["Core", "HP", "Health pool (stat ×5)"],
-                  ["Weapon", "ATK", "Damage per hit"],
-                  ["Arms", "CRIT", "Chance to double a hit"],
-                  ["Jetpack", "EVA", "Chance to dodge"],
-                  ["Legs", "SPD", "Strikes first; extra-hit chance"],
-                  ["Drone", "LUCK", "Damage swing in your favour"],
-                ].map(([n, s, d]) => (
-                  <tr key={n}><td>{n}</td><td>{s}</td><td>{d}</td></tr>
-                ))}
-              </tbody>
-            </table>
-            <p className="meta">
-              Empty slots fight on base stats (HP 50, ATK 5, ACC 50%). Fights run round-by-round
-              on-chain, ~20 rounds max; more HP left wins.
-            </p>
-            <div className="items">
-              {RARITIES.map((r) => (
-                <div className={`item r${r.rarity}`} key={r.rarity} style={{ cursor: "default" }}>
-                  <PartImg typeSlug="weapon" raritySlug={r.slug} name={`Weapon · ${r.name}`} />
-                  <div className="pname">Weapon · {r.name}</div>
-                  <div className="pmeta">ATK {r.band}</div>
-                </div>
-              ))}
-            </div>
-          </div>
-          <div className="card">
-            <div className="title">Where the money goes</div>
-            <table>
-              <tbody>
-                <tr><td>Paid draw {DRAW_PRICE_BNB} BNB</td><td className="num">95% pool · 5% creator</td></tr>
-                <tr><td>Paid duel pot (2 × {DUEL_ENTRY_BNB} BNB)</td><td className="num">90% winner · 5% pool · 5% creator</td></tr>
-                <tr><td>Season settlement</td><td className="num">50% of pool → Top 20 + 3 Legendaries by lottery</td></tr>
-                <tr><td>Secondary sales</td><td className="num">5% royalty (ERC-2981) to creator</td></tr>
-                <tr><td>Bounties</td><td className="num">100% to whoever beats the target in a paid duel</td></tr>
-              </tbody>
-            </table>
-            <p className="meta">
-              Trade parts on <a href={ELEMENT_URL} target="_blank" rel="noreferrer">Element</a> or{" "}
-              <a href={OPENSEA_URL} target="_blank" rel="noreferrer">OpenSea</a> once the
-              collection is live.
-            </p>
-          </div>
-          <div className="card">
-            <div className="title">🔒 The trust rules</div>
-            <p className="meta">
-              The owner key ({short(CREATOR_ADDRESS)}) is marketplace identity only: it can set
-              the metadata base URI and <em>nothing else</em>. Odds, caps, prices and splits are
-              immutable constants baked into the contract. There is no mint button, no pause, no
-              seizure — and no withdrawal function: the pool can only leave as duel pots and
-              season payouts, exactly as published above. The 50 Champion-Edition Legendaries sit
-              in the contract's own vault and leave only as season lottery prizes.
-            </p>
-          </div>
-        </section>
-      )}
-
-      {tab === "agent" && (
+            {tab === "agent" && (
         <section>
           <h2>Play through your agent</h2>
           <div className="card">
@@ -1318,6 +1590,344 @@ export default function App() {
               {DRAW_PRICE_BNB} BNB, everything else is 0 unless you chose a bounty amount.
               Fusion and overclock burn parts forever — a good agent double-checks those with you.
             </p>
+          </div>
+        </section>
+      )}
+      </>
+      )}
+
+      {route.page === "robots" && (
+        <section>
+          <h2>Robots — {stats ? stats.robots.toLocaleString() : "—"} minted</h2>
+          <p className="meta">
+            Every robot ever minted, newest first. Each one is soulbound to its Agent ID
+            holder — click through for its full loadout, fight record and season points.
+          </p>
+          <div className="filters">
+            <label>
+              Search by token # or robot #
+              <input value={galQuery} onChange={(e) => { setGalQuery(e.target.value); setGalPage(0); }} placeholder="e.g. 123" inputMode="numeric" />
+            </label>
+            <label>
+              Sort
+              <select value={galSort} onChange={(e) => { setGalSort(e.target.value as typeof galSort); setGalPage(0); }}>
+                <option value="new">Newest first</option>
+                <option value="old">Oldest first</option>
+                <option value="serial">Robot # (low → high)</option>
+              </select>
+            </label>
+          </div>
+          {!gallery && !galleryError && <p className="meta">Loading robots from the chain…</p>}
+          {galleryError && <p className="error">Could not load the robot list — check your connection and reload.</p>}
+          {gallery && robots.length === 0 && <p className="meta">No robots match that search.</p>}
+          {gallery && robots.length > 0 && (
+            <>
+              <div className="items">
+                {robots.slice(galPage * 24, galPage * 24 + 24).map((t) => (
+                  <a href={`#/robots/${t.id}`} key={t.id} className="item r0" style={{ textDecoration: "none", color: "inherit" }}>
+                    <ArtImg src={`/art/tokens/${t.id}.png`} fallback={robotArtFallback()} alt={`Agent X Robot #${t.serial}`} />
+                    <div className="pname">Agent X Robot #{t.serial}</div>
+                    <div className="pmeta">
+                      Token #{t.id} · chassis {t.chassis}°
+                      <br />Owner {short(t.owner ?? "")}
+                    </div>
+                  </a>
+                ))}
+              </div>
+              <div className="pager">
+                <button className="ghost" disabled={galPage === 0} onClick={() => setGalPage((p) => Math.max(0, p - 1))}>← Newer</button>
+                <span className="meta">Page {galPage + 1} of {Math.max(1, Math.ceil(robots.length / 24))}</span>
+                <button className="ghost" disabled={(galPage + 1) * 24 >= robots.length} onClick={() => setGalPage((p) => p + 1)}>Older →</button>
+              </div>
+              <p className="meta">Robot art comes from the per-token image when it exists — tokens minted after #67 show the generic robot until their art is uploaded.</p>
+            </>
+          )}
+        </section>
+      )}
+
+      {route.page === "robot" && (
+        <section>
+          <h2>Robot #{route.robotId}</h2>
+          {profileMissing && (
+            <div className="card warn">
+              <div className="title">No robot at token #{route.robotId}</div>
+              <p className="meta">That token is an accessory, was never minted, or no longer exists. <a href="#/robots">Browse all robots →</a></p>
+            </div>
+          )}
+          {!profile && !profileMissing && <p className="meta">Loading robot #{route.robotId} from the chain…</p>}
+          {profile && (
+            <>
+              <div className="hero">
+                <ArtImg src={`/art/tokens/${profile.row.id}.png`} fallback={robotArtFallback()} alt={`Agent X Robot #${profile.row.serial}`} />
+                <div>
+                  <h1>Agent X Robot <span>#{profile.row.serial}</span></h1>
+                  <p className="tagline">
+                    Token #{profile.row.id} · soulbound · chassis {profile.row.chassis}°
+                    <br />Owner {profile.owner} ({short(profile.owner)})
+                  </p>
+                  <p className="meta">
+                    <a href={`https://bscscan.com/token/${AXR_ADDRESS}?a=${profile.row.id}`} target="_blank" rel="noreferrer">View on BscScan ↗</a>
+                    {" · "}
+                    <a href={ELEMENT_COLLECTION_URL} target="_blank" rel="noreferrer">Trade parts on Element ↗</a>
+                  </p>
+                  <button onClick={() => { setTab("arena"); window.location.hash = "#/"; }}>
+                    ⚔️ Challenge this robot
+                  </button>
+                  <p className="meta" style={{ marginTop: 6 }}>Opens the Arena tab on the home page — pick this robot as your target there.</p>
+                </div>
+              </div>
+              <div className="counters">
+                <div className="counter"><div className="num">{profile.power}</div><div className="lbl">Power</div></div>
+                <div className="counter"><div className="num">{profile.wins}W · {profile.losses}L</div><div className="lbl">Duel record</div></div>
+                <div className="counter"><div className="num">{profile.streak}</div><div className="lbl">Win streak</div></div>
+                <div className="counter"><div className="num">{profile.points === null ? "—" : profile.points}</div><div className="lbl">Season {stats ? stats.season + 1 : "—"} points</div></div>
+              </div>
+              <div className="card">
+                <div className="title">Fight stats</div>
+                <div className="statgrid">
+                  {["HP", "ATK", "DEF", "ACC", "EVA", "CRIT", "SPD", "LUCK"].map((label, i) => (
+                    <div className="statcell" key={label}>
+                      <div className="sv">{profile.fight[i] ?? 0}</div>
+                      <div className="sl">{label}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="card">
+                <div className="title">Equipped loadout</div>
+                <div className="slots">
+                  {PART_TYPES.map((p) => {
+                    const item = profile.slots[p.type];
+                    return (
+                      <div className={`slot ${item ? `r${item.rarity}` : "empty"}`} key={p.type}>
+                        <div className="sname">{p.name} · {p.stat}</div>
+                        {item ? (
+                          <>
+                            <PartImg typeSlug={p.slug} raritySlug={RARITIES[item.rarity].slug} name={partName(item)} />
+                            <div className="pname">{RARITIES[item.rarity].name}</div>
+                            <div className="meta">
+                              {p.stat} {item.stat + item.ocBonus}
+                              {item.ocBonus > 0 && <> (base {item.stat} + {item.ocBonus} OC)</>}
+                              {item.champion && <> · 🏆 CE #{item.serial}</>}
+                              <br />Token #{item.id}
+                            </div>
+                          </>
+                        ) : (
+                          <div className="meta" style={{ marginTop: 6 }}>Empty slot.</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="card">
+                <div className="title">Recent duels</div>
+                {duels.filter((d) => d.winnerRobot === profile.row.id || d.loserRobot === profile.row.id).length === 0 && (
+                  <p className="meta">No duels on record for this robot yet.</p>
+                )}
+                {duels.filter((d) => d.winnerRobot === profile.row.id || d.loserRobot === profile.row.id).slice(0, 10).map((d) => (
+                  <div className="act-row" key={d.challengeId}>
+                    <span>⚔️ #{d.challengeId}</span>
+                    <span>Robot #{d.winnerRobot} beat Robot #{d.loserRobot}</span>
+                    <span className="badge">+{d.points} pts</span>
+                    {d.potPaid > 0n && <span className="badge hot">pot {fmtBNB(d.potPaid)} BNB</span>}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </section>
+      )}
+
+      {route.page === "workshop" && (
+        <section>
+          <h2>Workshop — parts, fusion & overclock</h2>
+          <p className="meta">
+            Everything your robot wears is a tradeable part. Eight types, four rarities, one
+            stat each. Parts are drawn, fused up the ladder, overclocked into keepers, and
+            equipped — empty slots fight on base stats.
+          </p>
+          <div className="card">
+            <div className="title">The 8 part types</div>
+            <table>
+              <thead><tr><th>Part</th><th>Stat</th><th>What it does in a fight</th></tr></thead>
+              <tbody>
+                {[
+                  ["Helmet", "DEF", "Soaks damage"],
+                  ["Visor", "ACC", "Chance your hits land"],
+                  ["Core", "HP", "Health pool (stat ×5)"],
+                  ["Weapon", "ATK", "Damage per hit"],
+                  ["Arms", "CRIT", "Chance to double a hit"],
+                  ["Jetpack", "EVA", "Chance to dodge"],
+                  ["Legs", "SPD", "Strikes first; extra-hit chance"],
+                  ["Drone", "LUCK", "Damage swing in your favour"],
+                ].map(([n, s, d]) => (
+                  <tr key={n}><td>{n}</td><td>{s}</td><td>{d}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="card">
+            <div className="title">Rarity bands & draw odds</div>
+            <table>
+              <thead><tr><th>Rarity</th><th>Stat band</th><th className="num">Free starter part</th><th className="num">Paid draw</th></tr></thead>
+              <tbody>
+                {RARITIES.map((r) => (
+                  <tr key={r.rarity}>
+                    <td className={`rt${r.rarity}`}><strong>{r.name}</strong></td>
+                    <td>{r.band} (Core HP ×5)</td>
+                    <td className="num">{FREE_ODDS[r.rarity]}%</td>
+                    <td className="num">{PAID_ODDS[r.rarity]}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="meta">
+              Paid draws cost {DRAW_PRICE_BNB} BNB (max {MAX_PAID_DRAWS_PER_DAY}/day per wallet)
+              and are capped at {DRAW_CAP_PER_TYPE.toLocaleString()} per type — 20,000 parts
+              ever. Draw type is uniform across the 8 parts.
+            </p>
+          </div>
+          <div className="card">
+            <div className="title">🔥 Fusion — burn 2, get the next rarity</div>
+            <p className="meta">
+              2 Uncommon → 1 Rare · 2 Rare → 1 Epic · 2 Epic → 1 Legendary. Same type in →
+              same type out, guaranteed; mixed types → random type. Every fusion rolls a fresh
+              stat in the new band and is net −1 supply (fusion mints don't count against the
+              draw cap). Champion-Edition parts can never be burned as fusion fuel.
+            </p>
+          </div>
+          <div className="card">
+            <div className="title">⚡ Overclock — burn a part into a keeper</div>
+            <p className="meta">
+              Burn a same-type part into an equipped part (or one in your inventory) to raise
+              its stat. The bonus roll scales with the fuel part's rarity (U 1–3 / R 2–6 /
+              E 4–12 / L 8–25); the total bonus is capped by the target's rarity: Uncommon {OC_CAPS[0]} ·
+              Rare {OC_CAPS[1]} · Epic {OC_CAPS[2]} · Legendary {OC_CAPS[3]}. Champion parts can
+              be overclock targets, never fuel. The bonus is on-chain and survives trading.
+            </p>
+          </div>
+          <div className="card">
+            <div className="title">Minted parts ({parts.length.toLocaleString()})</div>
+            <div className="filters">
+              <label>
+                Type
+                <select value={wsType} onChange={(e) => { setWsType(Number(e.target.value)); setWsPage(0); }}>
+                  <option value={-1}>All types</option>
+                  {PART_TYPES.map((p) => <option key={p.type} value={p.type}>{p.name}</option>)}
+                </select>
+              </label>
+              <label>
+                Rarity
+                <select value={wsRarity} onChange={(e) => { setWsRarity(Number(e.target.value)); setWsPage(0); }}>
+                  <option value={-1}>All rarities</option>
+                  {RARITIES.map((r) => <option key={r.rarity} value={r.rarity}>{r.name}</option>)}
+                </select>
+              </label>
+              <label>
+                Token #
+                <input value={wsQuery} onChange={(e) => { setWsQuery(e.target.value); setWsPage(0); }} placeholder="e.g. 123" inputMode="numeric" />
+              </label>
+              <label>
+                Sort
+                <select value={wsSort} onChange={(e) => { setWsSort(e.target.value as typeof wsSort); setWsPage(0); }}>
+                  <option value="new">Newest first</option>
+                  <option value="old">Oldest first</option>
+                  <option value="stat">Highest stat first</option>
+                </select>
+              </label>
+            </div>
+            {!gallery && !galleryError && <p className="meta">Loading parts from the chain…</p>}
+            {galleryError && <p className="error">Could not load the parts list — check your connection and reload.</p>}
+            {gallery && parts.length === 0 && <p className="meta">No parts match those filters.</p>}
+            {gallery && parts.length > 0 && (
+              <>
+                <div className="items">
+                  {parts.slice(wsPage * 24, wsPage * 24 + 24).map((t) => (
+                    <div key={t.id} className={`item r${t.rarity}`} style={{ cursor: "default" }}>
+                      <PartImg typeSlug={PART_TYPES[t.accType].slug} raritySlug={RARITIES[t.rarity].slug} name={partName(t)} />
+                      <div className="pname">{partName(t)}</div>
+                      <div className="pmeta">
+                        {PART_TYPES[t.accType].stat} {t.stat + t.ocBonus}
+                        {t.ocBonus > 0 && <> (+{t.ocBonus} OC)</>}
+                        <br />Token #{t.id}
+                        {t.champion && <> · 🏆 CE #{t.serial}</>}
+                        {t.equipped && <> · equipped</>}
+                        <br />Owner {short(t.owner ?? "")}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="pager">
+                  <button className="ghost" disabled={wsPage === 0} onClick={() => setWsPage((p) => Math.max(0, p - 1))}>← Newer</button>
+                  <span className="meta">Page {wsPage + 1} of {Math.max(1, Math.ceil(parts.length / 24))}</span>
+                  <button className="ghost" disabled={(wsPage + 1) * 24 >= parts.length} onClick={() => setWsPage((p) => p + 1)}>Older →</button>
+                </div>
+              </>
+            )}
+          </div>
+        </section>
+      )}
+
+      {route.page === "market" && (
+        <section>
+          <h2>Market</h2>
+          <p className="meta">
+            Agent X Robot trades on Element, the primary BNB Chain NFT market. Floor price and
+            volume come from Element's API — they light up once the API key is connected.
+          </p>
+          <div className="card">
+            <div className="title">Market · Element</div>
+            <div className="counters">
+              <div className="counter">
+                <div className="num">{fmtPrice(market?.floorBnb ?? null)}</div>
+                <div className="lbl">Floor price</div>
+              </div>
+              <div className="counter">
+                <div className="num">{fmtPrice(market?.vol24hBnb ?? null)}</div>
+                <div className="lbl">Volume · 24h</div>
+              </div>
+              <div className="counter">
+                <div className="num">{fmtPrice(market?.totalVolBnb ?? null)}</div>
+                <div className="lbl">Total volume</div>
+              </div>
+              <div className="counter">
+                <div className="num">{market?.listed ?? "—"}</div>
+                <div className="lbl">Listed for sale</div>
+              </div>
+              <div className="counter">
+                <div className="num">{market?.owners ?? "—"}</div>
+                <div className="lbl">Owners</div>
+              </div>
+            </div>
+            <p className="meta" style={{ marginTop: 10 }}>
+              <a href={ELEMENT_COLLECTION_URL} target="_blank" rel="noreferrer">
+                Trade Agent X Robot on Element ↗
+              </a>
+              {market && !market.live
+                ? " · Live floor & volume light up once the Element API key is connected."
+                : ""}
+            </p>
+          </div>
+        </section>
+      )}
+
+      {route.page === "howto" && <HowToSection />}
+
+      {route.page === "arena" && (
+        <section>
+          <h2>Arena — coming soon</h2>
+          <div className="card placeholder">
+            <div className="title">The arena gates are still being built on this page</div>
+            <p className="meta">
+              Duels, open challenges and the bounty board already run from the Arena tab on the
+              home page — this page will host them properly, with the leaderboard alongside.
+              Season {stats ? stats.season + 1 : 1} is live now
+              {stats ? <> and ends in <span className="countdown">{fmtCountdown(seasonMsLeft)}</span></> : ""}.
+            </p>
+            <button onClick={() => { setTab("arena"); window.location.hash = "#/"; }}>
+              Go to the Arena tab
+            </button>
           </div>
         </section>
       )}
