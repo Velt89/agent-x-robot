@@ -65,15 +65,14 @@ export const ELEMENT_COLLECTION_URL =
 export const OPENSEA_URL = "https://opensea.io";
 
 // ---------------------------------------------------------------------------
-// Art. Placeholder samples live directly under /art/. The production set
-// lands under /art/parts/<type>-<rarity>.webp (+ /art/robot.webp) and takes
-// over automatically — <ArtImg> falls back to the samples until a file
-// exists, so swapping the art set needs no code change.
+// Art. The production flat-vector set ships as SVG under /art/parts/
+// (<type>-<rarity>.svg, copied from art/parts/) plus the robot vector.
+// <ArtImg> still falls back to the weapon samples if a file ever 404s.
 // ---------------------------------------------------------------------------
 export const ART_BASE = "/art";
 
 export function partArt(typeSlug: string, raritySlug: string): string {
-  return `${ART_BASE}/parts/${typeSlug}-${raritySlug}.webp`;
+  return `${ART_BASE}/parts/${typeSlug}-${raritySlug}.svg`;
 }
 
 export function partArtFallback(raritySlug: string): string {
@@ -82,7 +81,7 @@ export function partArtFallback(raritySlug: string): string {
 }
 
 export function robotArt(): string {
-  return `${ART_BASE}/robot.webp`;
+  return `${ART_BASE}/robot-vector.webp`;
 }
 
 export function robotArtFallback(): string {

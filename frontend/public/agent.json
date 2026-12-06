@@ -15,7 +15,7 @@
       "unequip": "node agent/agentxrobot.js unequip <accType>"
     },
     "flow": "preview-first, always: run a preview-* command (a simulation that broadcasts nothing), show the user the decoded summary, and only on their explicit go-ahead run execute <requestId>. Never execute a stale (expired) preview.",
-    "helper": "node agent/agentxrobot.js <command> (planned; run from the repo root once published)",
+    "helper": "node agent/agentxrobot.js <command> (run from the repo root)",
     "tool": "Your own wallet tooling for the dedicated/game wallet you control (the game is played from the player's wallet, not the creator wallet)"
   },
   "chainId": 56,

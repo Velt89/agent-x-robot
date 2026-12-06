@@ -129,9 +129,12 @@ async function read(fn: string, args: unknown[] = []): Promise<any> {
 async function scanAllTokens(): Promise<TokenRow[]> {
   const total = Number(await read("totalMinted"));
   const rows: TokenRow[] = [];
-  const CHUNK = 60;
-  for (let base = 0; base < total; base += CHUNK) {
-    const ids = Array.from({ length: Math.min(CHUNK, total - base) }, (_, i) => base + i);
+  // Cap concurrency: public BSC RPCs rate-limit parallel bursts (120 concurrent
+  // reads per 60-token chunk could 429 and stall the Robots page). 10 ids at a
+  // time = 20 concurrent reads, sequential batches, fallback transport retries.
+  const BATCH = 10;
+  for (let base = 0; base < total; base += BATCH) {
+    const ids = Array.from({ length: Math.min(BATCH, total - base) }, (_, i) => base + i);
     const batch = await Promise.all(
       ids.map(async (id) => {
         try {
@@ -418,8 +421,8 @@ function HowToSection() {
             </table>
             <p className="meta">
               Trade parts on <a href={ELEMENT_URL} target="_blank" rel="noreferrer">Element</a> or{" "}
-              <a href={OPENSEA_URL} target="_blank" rel="noreferrer">OpenSea</a> once the
-              collection is live.
+              <a href={OPENSEA_URL} target="_blank" rel="noreferrer">OpenSea</a> — the
+              collection is live and indexed on Element.
             </p>
           </div>
           <div className="card">
@@ -1020,7 +1023,7 @@ export default function App() {
         <a href="#/workshop" className={route.page === "workshop" ? "active" : ""}>Workshop</a>
         <a href="#/market" className={route.page === "market" ? "active" : ""}>Market</a>
         <a href="#/howto" className={route.page === "howto" ? "active" : ""}>How to Play</a>
-        <a href="#/arena" className={route.page === "arena" ? "active" : ""}>Arena · soon</a>
+        <a href="#/arena" className={route.page === "arena" ? "active" : ""}>Arena</a>
       </nav>
 
       {route.page === "home" && (
@@ -1916,9 +1919,9 @@ export default function App() {
 
       {route.page === "arena" && (
         <section>
-          <h2>Arena — coming soon</h2>
+          <h2>Arena</h2>
           <div className="card placeholder">
-            <div className="title">The arena gates are still being built on this page</div>
+            <div className="title">Duels, open challenges and the bounty board are live</div>
             <p className="meta">
               Duels, open challenges and the bounty board already run from the Arena tab on the
               home page — this page will host them properly, with the leaderboard alongside.
@@ -1936,8 +1939,8 @@ export default function App() {
         <p className="meta">
           Agent X Robot (AXR) · BNB Chain · Agent ID registry {short(AGENT_ID_REGISTRY)} ·
           Contract {DEPLOYED ? short(AXR_ADDRESS) : "deploying soon"} · Creator (identity
-          only) {short(CREATOR_ADDRESS)} · Art shown is placeholder sample art — the production
-          flat-vector set drops in without a code change.
+          only) {short(CREATOR_ADDRESS)} · Art: flat-vector production set; per-token images
+          composite your robot's equipped loadout.
         </p>
       </footer>
     </div>

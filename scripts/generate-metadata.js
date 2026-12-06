@@ -81,7 +81,7 @@ const iface = new ethers.Interface(artifact.abi);
 async function ethCall(data, attempt = 0) {
   const rpc = RPCS[attempt % RPCS.length];
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 20000);
+  const t = setTimeout(() => ctrl.abort(), 60000);
   try {
     const res = await fetch(rpc, {
       method: 'POST',
@@ -107,6 +107,44 @@ async function call(fn, args = []) {
   const raw = await ethCall(data);
   const out = iface.decodeFunctionResult(fn, raw);
   return out.length === 1 ? out[0] : out;
+}
+
+// JSON-RPC batch: many eth_calls in ONE HTTP request (the sequential
+// one-request-per-read loop needed ~4,700 requests for 882 tokens and took
+// hours through slow egress; batching + a small worker pool cuts it to minutes).
+async function callBatch(calls, attempt = 0) {
+  if (!calls.length) return [];
+  const rpc = RPCS[attempt % RPCS.length];
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 60000);
+  try {
+    const payload = calls.map((c, i) => ({
+      jsonrpc: '2.0', id: i + 1, method: 'eth_call',
+      params: [{ to: CONTRACT, data: iface.encodeFunctionData(c.fn, c.args || []) }, 'latest'],
+    }));
+    const res = await fetch(rpc, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    const j = await res.json();
+    if (!Array.isArray(j)) throw new Error('batch: non-array response');
+    const byId = new Map(j.map((r) => [r.id, r]));
+    return calls.map((c, i) => {
+      const r = byId.get(i + 1);
+      if (!r) throw new Error(`batch: missing id ${i + 1}`);
+      if (r.error) throw new Error(`rpc error ${r.error.code}: ${r.error.message} ${r.error.data || ''}`);
+      const out = iface.decodeFunctionResult(c.fn, r.result);
+      return out.length === 1 ? out[0] : out;
+    });
+  } catch (e) {
+    if (attempt >= RPCS.length * 2 - 1) throw e;
+    await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+    return callBatch(calls, attempt + 1);
+  } finally {
+    clearTimeout(t);
+  }
 }
 
 function isNotExistError(e) {
@@ -235,7 +273,7 @@ async function main() {
   const targets = only ? ids.filter((i) => only.includes(i)) : ids;
 
   let generated = 0, skipped = 0, burned = 0, mismatches = 0;
-  for (const id of targets) {
+  async function processToken(id) {
     let infoRaw;
     try {
       infoRaw = await call('tokenInfo', [id]);
@@ -248,7 +286,7 @@ async function main() {
         delete state.tokens[id];
         burned++;
         console.log(`#${id}: burned — outputs removed`);
-        continue;
+        return;
       }
       throw e;
     }
@@ -261,14 +299,16 @@ async function main() {
     let ceName = '';
     if (info.champion) ceName = await call('championName', [id]);
 
-    // Equipped loadout for robots.
+    // Equipped loadout for robots (batched: 8 slot reads in one request).
     let equipped = [];
     let equippedNames = [];
     if (info.kind === 0) {
-      for (let t = 0; t < 8; t++) {
-        const accId = await call('equippedInSlot', [id, t]);
-        if (accId === ethers.MaxUint256) continue;
-        const acc = await call('tokenInfo', [Number(accId)]);
+      const slotIds = await callBatch(
+        Array.from({ length: 8 }, (_, t) => ({ fn: 'equippedInSlot', args: [id, t] }))
+      );
+      const accIds = slotIds.filter((a) => a !== ethers.MaxUint256).map((a) => Number(a));
+      const accs = await callBatch(accIds.map((a) => ({ fn: 'tokenInfo', args: [a] })));
+      for (const acc of accs) {
         equipped.push({ type: Number(acc[1]), rarity: Number(acc[2]) });
         equippedNames.push(`${TYPE_NAMES[Number(acc[1])]} (${RARITY_NAMES[Number(acc[2])]})`);
       }
@@ -279,7 +319,7 @@ async function main() {
     const jsonPath = path.join(META_DIR, `${id}.json`);
     if (!force && state.tokens[id] === hash && fs.existsSync(pngPath) && fs.existsSync(jsonPath)) {
       skipped++;
-      continue;
+      return;
     }
 
     // Cross-check name/description against the decoded on-chain tokenURI.
@@ -315,6 +355,18 @@ async function main() {
       : info.champion ? `CE-${pad2(info.serial)} ${ceName}` : `${meta.name} · ${STAT_NAMES[info.accType]} ${info.stat}`;
     console.log(`#${id}: generated ${label}`);
   }
+
+  // Small worker pool: tokens are independent; 6 concurrent workers keep the
+  // public RPC load modest while cutting wall-clock from hours to minutes.
+  const WORKERS = 6;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < targets.length) {
+      const id = targets[cursor++];
+      await processToken(id);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(WORKERS, targets.length) }, () => worker()));
 
   state.generatedAt = new Date().toISOString();
   state.totalMinted = totalMinted;
